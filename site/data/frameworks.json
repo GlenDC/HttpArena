@@ -2378,9 +2378,24 @@
       "response": true
     }
   },
+  "rama-tuned": {
+    "dir": "rama-tuned",
+    "description": "Rama 0.5 with one current-thread Tokio runtime per available CPU, shared TCP listeners, mimalloc and ServeDir worker I/O. Uses the same routes, native QUIC, gRPC, gateway and database stack as rama.",
+    "repo": "https://github.com/plabayo/rama",
+    "type": "flagship",
+    "engine": "rama-http-core",
+    "mode": "tuned",
+    "website": "https://ramaproxy.org",
+    "completeness": {
+      "routing": true,
+      "middleware": true,
+      "request": true,
+      "response": true
+    }
+  },
   "rama": {
     "dir": "rama",
-    "description": "Rama 0.4 on the multi-threaded Tokio runtime, default configuration. Routing and path/query/body extractors through the rama web Router, JSON via its Json response, compression through the rama CompressionLayer, static files through ServeDir, TLS via rustls and WebSocket via the rama-ws acceptor.",
+    "description": "Rama 0.5 on multi-threaded Tokio with mimalloc, rustls, native QUIC, rama-grpc, WebSocket echo and ServeDir. Rama proxies dynamic requests to the application over pooled HTTP/1.1. PostgreSQL via deadpool-postgres, Askama templates and Redis.",
     "repo": "https://github.com/plabayo/rama",
     "type": "flagship",
     "engine": "rama-http-core",
