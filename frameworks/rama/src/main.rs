@@ -3,19 +3,20 @@ use std::{sync::Arc, time::Duration};
 use rama::{
     Layer,
     http::{
+        Response,
         service::{
             fs::{ServeDir, ServeDirFileIo},
             web::{
                 Router,
                 extract::{Bytes, Path, Query, State},
-                response::Json,
+                response::{IntoResponse, Json},
             },
         },
         ws::handshake::server::WebSocketAcceptor,
     },
     layer::ConsumeErrLayer,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 mod db;
@@ -27,7 +28,7 @@ mod server;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 struct App {
-    dataset: Dataset,
+    dataset: Vec<DatasetItem>,
     db: db::Database,
 }
 
@@ -70,9 +71,30 @@ struct ProcessedItem<'a> {
 }
 
 #[derive(Serialize)]
-struct JsonResponse<'a> {
-    items: Vec<ProcessedItem<'a>>,
+struct JsonResponse<T> {
+    items: T,
     count: usize,
+}
+
+// Serialize each borrowed item directly into Rama's JSON response buffer.
+struct Items<I>(I);
+
+impl<I> Serialize for Items<I>
+where
+    I: Iterator + Clone,
+    I::Item: Serialize,
+{
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.clone())
+    }
+}
+
+fn json_items(items: impl ExactSizeIterator<Item = impl Serialize> + Clone) -> Response {
+    Json(JsonResponse {
+        count: items.len(),
+        items: Items(items),
+    })
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -96,15 +118,11 @@ struct DelayPath {
     ms: u64,
 }
 
-type Dataset = &'static [DatasetItem];
-
-fn load_dataset() -> Dataset {
-    let items: Vec<DatasetItem> = std::fs::read(DATASET_PATH)
+fn load_dataset() -> Vec<DatasetItem> {
+    std::fs::read(DATASET_PATH)
         .ok()
         .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default();
-    // leaked once so responses borrow the items instead of cloning them
-    Box::leak(items.into_boxed_slice())
+        .unwrap_or_default()
 }
 
 fn sum(query: &SumQuery) -> i64 {
@@ -134,25 +152,24 @@ async fn json(
     State(state): State<Arc<App>>,
     Path(JsonPath { count }): Path<JsonPath>,
     Query(JsonQuery { m }): Query<JsonQuery>,
-) -> Json<JsonResponse<'static>> {
-    let dataset = state.dataset;
+) -> Response {
+    let dataset = &state.dataset;
     let m = m.unwrap_or(1);
-    let items: Vec<_> = dataset[..count.min(dataset.len())]
-        .iter()
-        .map(|item| ProcessedItem {
-            id: item.id,
-            name: &item.name,
-            category: &item.category,
-            price: item.price,
-            quantity: item.quantity,
-            active: item.active,
-            tags: &item.tags,
-            rating: item.rating,
-            total: item.price * item.quantity * m,
-        })
-        .collect();
-    let count = items.len();
-    Json(JsonResponse { items, count })
+    json_items(
+        dataset[..count.min(dataset.len())]
+            .iter()
+            .map(|item| ProcessedItem {
+                id: item.id,
+                name: &item.name,
+                category: &item.category,
+                price: item.price,
+                quantity: item.quantity,
+                active: item.active,
+                tags: &item.tags,
+                rating: item.rating,
+                total: item.price * item.quantity * m,
+            }),
+    )
 }
 
 async fn echo(Bytes(body): Bytes) -> rama::bytes::Bytes {

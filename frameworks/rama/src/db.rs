@@ -9,7 +9,7 @@ use deadpool_postgres::{Manager, Pool};
 use rama::{
     error::BoxError,
     http::{
-        Request, Response, StatusCode,
+        HeaderValue, Request, Response, StatusCode,
         service::web::{
             extract::{Path, Query, State},
             response::{Html, IntoResponse, Json},
@@ -18,13 +18,28 @@ use rama::{
 };
 use redis::{AsyncCommands, aio::ConnectionManager};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use tokio::sync::Mutex;
-use tokio_postgres::{NoTls, Row};
+use tokio_postgres::{
+    NoTls, Row,
+    types::{FromSql, Json as PgJson},
+};
 
-use super::App;
+use super::{App, Rating, json_items};
 
-type Shard = Mutex<HashMap<String, (Instant, Value)>>;
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Item(i32),
+    User(i32),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Cached {
+    Item(Item<String>),
+    User(User),
+}
+
+type Shard = Mutex<HashMap<Key, (Instant, Cached)>>;
 
 pub struct Database {
     pool: Option<Pool>,
@@ -69,13 +84,13 @@ impl Database {
             .await?)
     }
 
-    async fn range(&self, query: Range) -> Result<Vec<Value>, BoxError> {
+    async fn range(&self, query: Range) -> Result<Vec<Row>, BoxError> {
         let limit = query.limit.unwrap_or(50).clamp(1, 50);
         let rows = self.client().await?.query(
             "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count
              FROM items WHERE price BETWEEN $1 AND $2 LIMIT $3",
             &[&query.min.unwrap_or(10), &query.max.unwrap_or(50), &limit]).await?;
-        Ok(rows.iter().map(item_json).collect())
+        Ok(rows)
     }
 
     async fn fortunes(&self) -> Result<String, BoxError> {
@@ -84,10 +99,12 @@ impl Database {
             .await?
             .query("SELECT id, message FROM fortune", &[])
             .await?;
-        let mut rows: Vec<(i32, String)> =
-            rows.iter().map(|row| (row.get(0), row.get(1))).collect();
-        rows.push((0, "Additional fortune added at request time.".into()));
-        rows.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+        let mut rows = rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .chain([(0, "Additional fortune added at request time.")])
+            .collect::<Vec<(i32, &str)>>();
+        rows.sort_unstable_by_key(|row| row.1);
         Ok(Fortunes { rows }.render()?)
     }
 
@@ -95,11 +112,10 @@ impl Database {
         &self.shards[id as usize % self.shards.len()]
     }
 
-    async fn read(&self, id: i32, user: bool) -> Result<Response, BoxError> {
-        let (key, ttl) = if user {
-            (format!("user:{id}"), 30)
-        } else {
-            (format!("item:{id}"), 1)
+    async fn read(&self, key: Key) -> Result<Response, BoxError> {
+        let (id, prefix, ttl) = match key {
+            Key::User(id) => (id, "user", 30),
+            Key::Item(id) => (id, "item", 1),
         };
         let mut cache = self.shard(id).lock().await;
         let now = Instant::now();
@@ -109,30 +125,41 @@ impl Database {
             return Ok(cached(value, "HIT"));
         }
         let mut redis = self.redis.clone().ok_or("REDIS_URL is unset")?;
-        let raw: Option<String> = redis.get(&key).await?;
+        let redis_key = format!("{prefix}:{id}");
+        let raw: Option<Vec<u8>> = redis.get(&redis_key).await?;
         let (value, status) = if let Some(raw) = raw {
-            (serde_json::from_str(&raw)?, "HIT")
+            let value = match key {
+                Key::User(_) => Cached::User(serde_json::from_slice(&raw)?),
+                Key::Item(_) => Cached::Item(serde_json::from_slice(&raw)?),
+            };
+            (value, "HIT")
         } else {
             let client = self.client().await?;
-            let value = if user {
-                let row = client
-                    .query_one("SELECT id,name,email,plan FROM users WHERE id=$1", &[&id])
-                    .await?;
-                json!({
-                    "id": row.get::<_, i32>(0),
-                    "name": row.get::<_, &str>(1),
-                    "email": row.get::<_, &str>(2),
-                    "plan": row.get::<_, &str>(3),
-                })
-            } else {
-                let row = client.query_one(
-                    "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count
-                     FROM items WHERE id=$1", &[&id]
-                ).await?;
-                item_json(&row)
+            let value = match key {
+                Key::User(_) => {
+                    let row = client
+                        .query_one("SELECT id,name,email,plan FROM users WHERE id=$1", &[&id])
+                        .await?;
+                    Cached::User(User {
+                        id: row.get(0),
+                        name: row.get(1),
+                        email: row.get(2),
+                        plan: row.get(3),
+                    })
+                }
+                Key::Item(_) => {
+                    let row = client
+                        .query_one(
+                            "SELECT id, name, category, price, quantity, active, tags,
+                                    rating_score, rating_count FROM items WHERE id=$1",
+                            &[&id],
+                        )
+                        .await?;
+                    Cached::Item(Item::from(&row))
+                }
             };
             let () = redis
-                .set_ex(&key, serde_json::to_string(&value)?, ttl)
+                .set_ex(redis_key, serde_json::to_vec(&value)?, ttl)
                 .await?;
             (value, "MISS")
         };
@@ -155,33 +182,55 @@ impl Database {
         if count == 0 {
             return Ok(StatusCode::NOT_FOUND);
         }
-        let key = format!("item:{id}");
-        cache.remove(&key);
-        let _: usize = redis.del(key).await?;
+        cache.remove(&Key::Item(id));
+        let _: usize = redis.del(format!("item:{id}")).await?;
         Ok(StatusCode::NO_CONTENT)
     }
 }
 
-fn cached(value: &Value, status: &'static str) -> Response {
+fn cached(value: &Cached, status: &'static str) -> Response {
     let mut res = Json(value).into_response();
-    res.headers_mut().insert("x-cache", status.parse().unwrap());
+    res.headers_mut()
+        .insert("x-cache", HeaderValue::from_static(status));
     res
 }
 
-fn item_json(row: &Row) -> Value {
-    json!({
-        "id": row.get::<_, i32>(0),
-        "name": row.get::<_, &str>(1),
-        "category": row.get::<_, &str>(2),
-        "price": row.get::<_, i32>(3),
-        "quantity": row.get::<_, i32>(4),
-        "active": row.get::<_, bool>(5),
-        "tags": row.get::<_, Value>(6),
-        "rating": {
-            "score": row.get::<_, i32>(7),
-            "count": row.get::<_, i32>(8),
-        },
-    })
+#[derive(Serialize, Deserialize)]
+struct User {
+    id: i32,
+    name: String,
+    email: String,
+    plan: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Item<T> {
+    id: i32,
+    name: T,
+    category: T,
+    price: i32,
+    quantity: i32,
+    active: bool,
+    tags: Vec<String>,
+    rating: Rating,
+}
+
+impl<'a, T: FromSql<'a>> From<&'a Row> for Item<T> {
+    fn from(row: &'a Row) -> Self {
+        Self {
+            id: row.get(0),
+            name: row.get(1),
+            category: row.get(2),
+            price: row.get(3),
+            quantity: row.get(4),
+            active: row.get(5),
+            tags: row.get::<_, PgJson<Vec<String>>>(6).0,
+            rating: Rating {
+                score: row.get::<_, i32>(7).into(),
+                count: row.get::<_, i32>(8).into(),
+            },
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -193,8 +242,8 @@ pub struct Range {
 
 #[derive(Template)]
 #[template(path = "fortunes.html")]
-struct Fortunes {
-    rows: Vec<(i32, String)>,
+struct Fortunes<'a> {
+    rows: Vec<(i32, &'a str)>,
 }
 
 #[derive(Deserialize)]
@@ -214,18 +263,9 @@ fn failure(err: BoxError) -> Response {
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
-#[derive(Serialize)]
-pub struct Items {
-    count: usize,
-    items: Vec<Value>,
-}
-
-pub async fn range(State(app): State<Arc<App>>, Query(query): Query<Range>) -> Json<Items> {
-    let items = app.db.range(query).await.unwrap_or_default();
-    Json(Items {
-        count: items.len(),
-        items,
-    })
+pub async fn range(State(app): State<Arc<App>>, Query(query): Query<Range>) -> Response {
+    let rows = app.db.range(query).await.unwrap_or_default();
+    json_items(rows.iter().map(Item::<&str>::from))
 }
 
 pub async fn fortunes(State(app): State<Arc<App>>) -> Response {
@@ -237,7 +277,10 @@ pub async fn fortunes(State(app): State<Arc<App>>) -> Response {
 }
 
 pub async fn item(State(app): State<Arc<App>>, Path(path): Path<ItemPath>) -> Response {
-    app.db.read(path.id, false).await.unwrap_or_else(failure)
+    app.db
+        .read(Key::Item(path.id))
+        .await
+        .unwrap_or_else(failure)
 }
 
 pub async fn me(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -248,7 +291,7 @@ pub async fn me(State(app): State<Arc<App>>, request: Request) -> Response {
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    app.db.read(id, true).await.unwrap_or_else(failure)
+    app.db.read(Key::User(id)).await.unwrap_or_else(failure)
 }
 
 pub async fn update(
