@@ -17,12 +17,15 @@ use rama::{
     layer::AddInputExtensionLayer,
     net::{
         Protocol,
-        address::HostWithOptPort,
+        address::{HostWithOptPort, SocketAddress},
         uri::{Uri, UriMatchReplaceOrigin},
     },
 };
 
 use super::App;
+
+const UPSTREAM: HostWithOptPort = HostWithOptPort::local_ipv4_with_port(8080);
+const AUTH: SocketAddress = SocketAddress::local_ipv4(9090);
 
 pub fn routes(router: Router<Arc<App>>) -> Router<Arc<App>> {
     let client = EasyHttpWebClient::connector_builder(WeakScope::detached())
@@ -33,15 +36,13 @@ pub fn routes(router: Router<Arc<App>>) -> Router<Arc<App>> {
         .with_default_http_connector()
         .with_default_connection_pool()
         .build_client();
-    let auth = Arc::new(client.clone());
+    let auth_uri = Uri::from_authority(Protocol::HTTP, AUTH).with_path("/_auth");
+    let auth = Arc::new((client.clone(), auth_uri));
     let upstream = Arc::new(
         (
             RemoveRequestHeaderLayer::hop_by_hop(),
             RemoveRequestHeaderLayer::exact(HOST),
-            RewriteUriLayer::new(UriMatchReplaceOrigin::new(
-                Protocol::HTTP,
-                "127.0.0.1:8080".parse::<HostWithOptPort>().unwrap(),
-            )),
+            RewriteUriLayer::new(UriMatchReplaceOrigin::new(Protocol::HTTP, UPSTREAM)),
             AddInputExtensionLayer::new(TargetHttpVersion(Version::HTTP_11)),
             RemoveResponseHeaderLayer::hop_by_hop(),
         )
@@ -54,13 +55,12 @@ pub fn routes(router: Router<Arc<App>>) -> Router<Arc<App>> {
         async move {
             request.headers_mut().remove("x-user-id");
             if request.uri().path().is_some_and(|p| p.has_prefix("api")) {
-                let mut check = Request::get(Uri::from_static("http://127.0.0.1:9090/_auth"))
-                    .body(Body::empty())
-                    .unwrap();
+                let (client, uri) = auth.as_ref();
+                let mut check = Request::get(uri.clone()).body(Body::empty()).unwrap();
                 if let Some(token) = request.headers_mut().remove(AUTHORIZATION) {
                     check.headers_mut().insert(AUTHORIZATION, token);
                 }
-                let Ok(verified) = auth.serve(check).await else {
+                let Ok(verified) = client.serve(check).await else {
                     return StatusCode::BAD_GATEWAY.into_response();
                 };
                 if verified.status() != StatusCode::OK {

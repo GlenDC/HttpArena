@@ -13,7 +13,7 @@ use rama::{
         server::HttpServer,
         service::web::Router,
     },
-    net::tls::ApplicationProtocol,
+    net::{address::SocketAddress, tls::ApplicationProtocol},
     quic::{Endpoint, ServerConfig, TransportConfig, tls::TlsOptions},
     tcp::server::TcpListener,
     tls::{
@@ -31,7 +31,16 @@ use super::{App, application};
 const CERT_PATH: &str = "/certs/server.crt";
 const KEY_PATH: &str = "/certs/server.key";
 
-// Bind once, then register a clone of each socket on every worker.
+const HTTP: SocketAddress = SocketAddress::default_ipv4(8080);
+const BACKEND: SocketAddress = SocketAddress::local_ipv4(8080);
+const HTTPS: SocketAddress = SocketAddress::default_ipv4(8081);
+const H2C: SocketAddress = SocketAddress::default_ipv4(8082);
+const H2: SocketAddress = SocketAddress::default_ipv4(8443);
+const H3: SocketAddress = SocketAddress::default_ipv6(8443);
+const BACKEND_H2C: SocketAddress = SocketAddress::local_ipv4(8082);
+
+// The tuned workers share one accept queue per port. Bind before starting
+// them, then register a clone with Rama in each worker's Tokio runtime.
 struct Listeners {
     cleartext: Option<StdTcpListener>,
     h2c: Option<StdTcpListener>,
@@ -54,17 +63,15 @@ pub fn run() {
     let tls = load_tls_config();
     assert!(!edge || tls.is_some(), "edge requires certificates");
 
-    let host = if std::env::var_os("RAMA_BACKEND").is_some() {
-        "127.0.0.1"
-    } else {
-        "0.0.0.0"
+    let backend = std::env::var_os("RAMA_BACKEND").is_some();
+    let bind = |addr: SocketAddress| {
+        StdTcpListener::bind(SocketAddr::from(addr)).expect("bind TCP listener")
     };
-    let bind = |port| StdTcpListener::bind((host, port)).expect("bind TCP listener");
     let sockets = Listeners {
-        cleartext: (!edge).then(|| bind(8080)),
-        h2c: (!edge).then(|| bind(8082)),
-        https: (!edge && tls.is_some()).then(|| bind(8081)),
-        h2: tls.as_ref().map(|_| bind(8443)),
+        cleartext: (!edge).then(|| bind(if backend { BACKEND } else { HTTP })),
+        h2c: (!edge).then(|| bind(if backend { BACKEND_H2C } else { H2C })),
+        https: (!edge && tls.is_some()).then(|| bind(HTTPS)),
+        h2: tls.as_ref().map(|_| bind(H2)),
     };
     let workers = if tuned {
         thread::available_parallelism().unwrap().get()
@@ -133,7 +140,7 @@ async fn serve(
         config.set_transport_config(Arc::new(transport));
         let ep = Endpoint::build(scope.clone())
             .with_server_config(config)
-            .bind_address("[::]:8443".parse::<SocketAddr>().unwrap())
+            .bind_address(H3)
             .await
             .unwrap();
         let svc = server.service(app);
