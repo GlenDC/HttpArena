@@ -1,0 +1,28 @@
+x-runtime: &runtime
+  build: ../rama
+  network_mode: host
+  security_opt: [seccomp:unconfined]
+  ulimits:
+    memlock: -1
+    nofile: {soft: 1048576, hard: 1048576}
+
+services:
+  proxy:
+    <<: *runtime
+    cpuset: "${PROXY_CPUSET:-0-15,64-79}"
+    environment:
+      RAMA_EDGE: "1"
+    volumes:
+      - ${CERTS_DIR}:/certs:ro
+      - ${DATA_DIR}/static:/data/static:ro
+    depends_on: [server]
+
+  server:
+    <<: *runtime
+    cpuset: "${SERVER_CPUSET:-16-31,80-95}"
+    environment:
+      RAMA_BACKEND: "1"
+      DATABASE_URL: ${DATABASE_URL}
+      DATABASE_MAX_CONN: ${DATABASE_MAX_CONN:-256}
+    volumes:
+      - ${DATA_DIR}/dataset.json:/data/dataset.json:ro

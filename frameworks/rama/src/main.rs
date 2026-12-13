@@ -1,13 +1,14 @@
 use std::{sync::Arc, time::Duration};
 
 use rama::{
-    Layer,
+    Layer, Service,
     crypto::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    graceful::WeakScope,
     http::{
         layer::{compression::CompressionLayer, error_handling::ErrorHandlerLayer},
         server::HttpServer,
         service::{
-            fs::ServeDir,
+            fs::{ServeDir, ServeDirFileIo},
             web::{
                 Router,
                 extract::{Bytes, Path, Query, State},
@@ -17,7 +18,6 @@ use rama::{
         ws::handshake::server::WebSocketAcceptor,
     },
     layer::ConsumeErrLayer,
-    rt::Executor,
     tcp::server::TcpListener,
     tls::{
         rustls::server::TlsAcceptorLayer,
@@ -130,10 +130,11 @@ async fn delay(Path(DelayPath { ms }): Path<DelayPath>) -> String {
 }
 
 async fn json(
-    State(dataset): State<Dataset>,
+    State(state): State<Arc<App>>,
     Path(JsonPath { count }): Path<JsonPath>,
     Query(JsonQuery { m }): Query<JsonQuery>,
 ) -> Json<JsonResponse<'static>> {
+    let dataset = state.dataset;
     let m = m.unwrap_or(1);
     let items: Vec<_> = dataset[..count.min(dataset.len())]
         .iter()
@@ -169,54 +170,222 @@ fn load_tls_config() -> Option<TlsServerConfig> {
     Some(TlsServerConfig::new().with_server_auth(ServerAuthData::new(cert_chain, key)))
 }
 
-#[tokio::main]
-async fn main() {
-    let router = Router::new_with_state(load_dataset())
-        .with_get("/pipeline", "ok")
+mod db;
+mod gateway;
+mod grpc;
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+struct App {
+    dataset: Dataset,
+    db: db::Database,
+}
+
+#[derive(Deserialize)]
+struct Rotation {
+    k: usize,
+}
+
+async fn round_trip(
+    Query(Rotation { k }): Query<Rotation>,
+    Json(mut doc): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    fn reorder(value: &mut serde_json::Value, k: usize) {
+        use serde_json::Value;
+        match value {
+            Value::Array(values) => {
+                let n = values.len();
+                if n > 1 {
+                    values.reverse();
+                    values.rotate_right(k % n);
+                }
+                for v in values {
+                    reorder(v, k);
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values_mut() {
+                    reorder(v, k);
+                }
+            }
+            _ => {}
+        }
+    }
+    reorder(&mut doc, k);
+    Json(doc)
+}
+
+async fn application(edge: bool, tuned: bool) -> Router<Arc<App>> {
+    let mut files = ServeDir::new(STATIC_DIR)
+        .with_precompressed_br()
+        .with_precompressed_gzip();
+    if tuned {
+        files = files.with_file_io(ServeDirFileIo::Worker);
+    }
+    let state = Arc::new(App {
+        dataset: load_dataset(),
+        db: db::Database::new().await,
+    });
+    let router = Router::new_with_state(state).with_endpoint_service("/static", files);
+    if edge {
+        return gateway::routes(router);
+    }
+    let router = if std::env::var_os("REDIS_URL").is_some() {
+        router
+            .with_get("/api/items/{id}", db::item)
+            .with_post("/api/items/{id}", db::update)
+            .with_get("/api/me", db::me)
+    } else {
+        router
+    };
+    router
         .with_get("/baseline11", baseline_get)
         .with_post("/baseline11", baseline_post)
         .with_get("/baseline2", baseline_get)
         .with_get("/delay/{ms}", delay)
         .with_get("/json/{count}", json)
+        .with_post("/json", round_trip)
+        .with_get("/async-db", db::range)
+        .with_get("/fortunes", db::fortunes)
+        .with_get("/public/baseline", baseline_get)
+        .with_get("/public/json/{count}", json)
+        .with_post("/benchmark.BenchmarkService/GetSum", grpc::server())
         .with_post("/echo", echo)
         .with_get(
             "/ws",
             ConsumeErrLayer::trace_as_debug()
                 .into_layer(WebSocketAcceptor::new().into_echo_service()),
         )
-        .with_endpoint_service(
-            "/static",
-            ServeDir::new(STATIC_DIR)
-                .with_precompressed_br()
-                .with_precompressed_gzip(),
-        );
-    let app = Arc::new((CompressionLayer::new(), ErrorHandlerLayer::new()).into_layer(router));
+}
 
-    let exec = Executor::default();
-    let h1 = HttpServer::new_http1(exec.clone()).service(app.clone());
-    let h2 = HttpServer::new_h2(exec.clone()).service(app);
-    let bind = async |addr: &str| {
-        TcpListener::bind_address(addr, exec.clone())
-            .await
-            .expect("bind tcp listener")
+fn main() {
+    let tuned = std::env::var_os("RAMA_TUNED").is_some();
+    let edge = std::env::var_os("RAMA_EDGE").is_some();
+    let runtime = if tuned {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    }
+    .enable_all()
+    .build()
+    .unwrap();
+    let router = Arc::new(runtime.block_on(application(edge, tuned)));
+    let tls = load_tls_config();
+    assert!(!edge || tls.is_some(), "edge requires certificates");
+
+    let mut ports = vec![];
+    if !edge {
+        ports.extend([8080, 8082]);
+    }
+    if tls.is_some() {
+        if !edge {
+            ports.push(8081);
+        }
+        ports.push(8443);
+    }
+    // Only the edge should be able to reach the authenticated backend.
+    let host = if std::env::var_os("RAMA_BACKEND").is_some() {
+        "127.0.0.1"
+    } else {
+        "0.0.0.0"
     };
+    let sockets: Vec<_> = ports
+        .into_iter()
+        .map(|port| {
+            let socket = std::net::TcpListener::bind((host, port)).unwrap();
+            (port, socket)
+        })
+        .collect();
+    let workers = if tuned {
+        std::thread::available_parallelism().unwrap().get()
+    } else {
+        1
+    };
+    std::thread::scope(|scope| {
+        let mut handles = vec![runtime.handle().clone()];
+        for _ in 1..workers {
+            let router = router.clone();
+            let tls = tls.clone();
+            let sockets = &sockets;
+            let worker = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            handles.push(worker.handle().clone());
+            scope.spawn(move || {
+                worker.block_on(serve(router, tls, sockets, vec![]));
+            });
+        }
+        runtime.block_on(serve(router, tls, &sockets, handles));
+    });
+}
 
-    // One protocol per port: 8080 HTTP/1.1 and WebSocket, 8082 h2c with prior knowledge.
-    let mut servers = vec![
-        tokio::spawn(bind("0.0.0.0:8080").await.serve(h1.clone())),
-        tokio::spawn(bind("0.0.0.0:8082").await.serve(h2.clone())),
-    ];
-
-    // TLS listeners only exist when the harness mounts the certificates:
-    // 8081 HTTP/1.1 over TLS, 8443 HTTP/2 over TLS.
-    if let Some(tls) = load_tls_config() {
-        let h1_tls = TlsAcceptorLayer::new(tls.clone().with_alpn_http_1()).into_layer(h1);
-        let h2_tls = TlsAcceptorLayer::new(tls.with_alpn_http_2()).into_layer(h2);
-        servers.push(tokio::spawn(bind("0.0.0.0:8081").await.serve(h1_tls)));
-        servers.push(tokio::spawn(bind("0.0.0.0:8443").await.serve(h2_tls)));
+async fn serve(
+    router: Arc<Router<Arc<App>>>,
+    tls: Option<TlsServerConfig>,
+    sockets: &[(u16, std::net::TcpListener)],
+    quic_workers: Vec<tokio::runtime::Handle>,
+) {
+    let app = Arc::new((CompressionLayer::new(), ErrorHandlerLayer::new()).into_layer(router));
+    let scope = WeakScope::detached();
+    let mut tasks = tokio::task::JoinSet::new();
+    for (port, socket) in sockets {
+        let listener =
+            TcpListener::try_from_std_tcp_listener(socket.try_clone().unwrap(), scope.clone())
+                .unwrap();
+        match port {
+            8080 => {
+                tasks.spawn(listener.serve(HttpServer::auto(scope.clone()).service(app.clone())))
+            }
+            8082 => {
+                tasks.spawn(listener.serve(HttpServer::new_h2(scope.clone()).service(app.clone())))
+            }
+            8081 => {
+                let h1 = HttpServer::new_http1(scope.clone()).service(app.clone());
+                let accept = TlsAcceptorLayer::new(tls.clone().unwrap().with_alpn_http_1());
+                tasks.spawn(listener.serve(accept.into_layer(h1)))
+            }
+            8443 => {
+                let h2 = HttpServer::new_h2(scope.clone()).service(app.clone());
+                let accept = TlsAcceptorLayer::new(tls.clone().unwrap().with_alpn_http_2());
+                tasks.spawn(listener.serve(accept.into_layer(h2)))
+            }
+            _ => unreachable!(),
+        };
     }
 
-    for server in servers {
-        let _ = server.await;
+    // One endpoint owns the UDP socket and dispatches incoming QUIC connections.
+    if !quic_workers.is_empty()
+        && let Some(tls) = tls
+    {
+        use rama::{
+            net::tls::ApplicationProtocol,
+            quic::{Endpoint, ServerConfig, TransportConfig, tls::TlsOptions},
+        };
+        let server = HttpServer::new_http3(scope.clone());
+        let mut transport = TransportConfig::default();
+        server.http3().configure_transport(&mut transport).unwrap();
+        let tls = tls.with_alpn([ApplicationProtocol::HTTP_3].into_iter().collect());
+        let mut config = ServerConfig::try_from_rama_tls(&tls, TlsOptions::default()).unwrap();
+        config.set_transport_config(Arc::new(transport));
+        let ep = Endpoint::build(scope)
+            .with_server_config(config)
+            .bind_address("[::]:8443".parse::<std::net::SocketAddr>().unwrap())
+            .await
+            .unwrap();
+        let svc = server.service(app);
+        tasks.spawn(async move {
+            let mut workers = quic_workers.iter().cycle();
+            while let Some(incoming) = ep.accept().await {
+                let svc = svc.clone();
+                workers.next().unwrap().spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        let _ = svc.serve(conn).await;
+                    }
+                });
+            }
+        });
     }
+    panic!("listener exited: {:?}", tasks.join_next().await);
 }

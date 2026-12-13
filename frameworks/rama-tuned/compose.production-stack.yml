@@ -1,0 +1,16 @@
+services:
+  edge:
+    extends: {file: ../rama/compose.production-stack.yml, service: edge}
+    environment:
+      RAMA_TUNED: "1"
+
+  server:
+    extends: {file: ../rama/compose.production-stack.yml, service: server}
+    environment:
+      RAMA_TUNED: "1"
+
+  cache:
+    extends: {file: ../rama/compose.production-stack.yml, service: cache}
+
+  authsvc:
+    extends: {file: ../rama/compose.production-stack.yml, service: authsvc}

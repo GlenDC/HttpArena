@@ -1,0 +1,10 @@
+services:
+  proxy:
+    extends: {file: ../rama/compose.gateway.yml, service: proxy}
+    environment:
+      RAMA_TUNED: "1"
+
+  server:
+    extends: {file: ../rama/compose.gateway.yml, service: server}
+    environment:
+      RAMA_TUNED: "1"

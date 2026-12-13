@@ -10,27 +10,41 @@
     "response": true
   },
   "engine": "rama-http-core",
-  "description": "Rama 0.4 on the multi-threaded Tokio runtime, default configuration. Routing and path/query/body extractors through the rama web Router, JSON via its Json response, compression through the rama CompressionLayer, static files through ServeDir, TLS via rustls and WebSocket via the rama-ws acceptor.",
+  "description": "Rama 0.5 on multi-threaded Tokio with mimalloc, rustls, native QUIC, rama-grpc, WebSocket echo and ServeDir. Rama proxies dynamic requests to the application over pooled HTTP/1.1. PostgreSQL via deadpool-postgres, Askama templates and Redis.",
   "repo": "https://github.com/plabayo/rama",
   "website": "https://ramaproxy.org",
   "enabled": true,
   "tests": [
     "baseline",
     "limited-conn",
+    "uneven-con",
     "async",
     "latency-1m",
     "latency-10k",
+    "connections-1m",
+    "json",
     "json-comp",
     "json-tls",
     "8gbit",
     "static-tls",
+    "async-db",
+    "fortunes",
     "baseline-h2",
     "static-h2",
     "baseline-h2c",
     "json-h2c",
+    "baseline-h3",
+    "static-h3",
+    "unary-grpc",
+    "unary-grpc-tls",
     "echo-ws",
     "echo-ws-pipeline",
-    "echo-ws-limited"
+    "echo-ws-limited",
+    "gateway-64",
+    "gateway-h3",
+    "production-stack"
   ],
-  "maintainers": ["GlenDC"]
+  "maintainers": [
+    "GlenDC"
+  ]
 }

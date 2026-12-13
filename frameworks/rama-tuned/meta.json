@@ -1,0 +1,50 @@
+{
+  "display_name": "rama-tuned",
+  "language": "Rust",
+  "type": "flagship",
+  "mode": "tuned",
+  "completeness": {
+    "routing": true,
+    "middleware": true,
+    "request": true,
+    "response": true
+  },
+  "engine": "rama-http-core",
+  "description": "Rama 0.5 with one current-thread Tokio runtime per available CPU, shared TCP listeners, mimalloc and ServeDir worker I/O. Uses the same routes, native QUIC, gRPC, gateway and database stack as rama.",
+  "repo": "https://github.com/plabayo/rama",
+  "website": "https://ramaproxy.org",
+  "enabled": true,
+  "tests": [
+    "baseline",
+    "limited-conn",
+    "uneven-con",
+    "async",
+    "latency-1m",
+    "latency-10k",
+    "connections-1m",
+    "json",
+    "json-comp",
+    "json-tls",
+    "8gbit",
+    "static-tls",
+    "async-db",
+    "fortunes",
+    "baseline-h2",
+    "static-h2",
+    "baseline-h2c",
+    "json-h2c",
+    "baseline-h3",
+    "static-h3",
+    "unary-grpc",
+    "unary-grpc-tls",
+    "echo-ws",
+    "echo-ws-pipeline",
+    "echo-ws-limited",
+    "gateway-64",
+    "gateway-h3",
+    "production-stack"
+  ],
+  "maintainers": [
+    "GlenDC"
+  ]
+}

@@ -1,0 +1,6 @@
+# The same proxy listens on TCP and UDP 8443.
+services:
+  proxy:
+    extends: {file: compose.gateway.yml, service: proxy}
+  server:
+    extends: {file: compose.gateway.yml, service: server}
