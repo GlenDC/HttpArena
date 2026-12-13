@@ -6,22 +6,24 @@ use std::{
 
 use askama::Template;
 use deadpool_postgres::{Manager, Pool};
-use rama::http::{
-    Request, Response, StatusCode,
-    service::web::{
-        extract::{Path, Query, State},
-        response::{Html, IntoResponse, Json},
+use rama::{
+    error::BoxError,
+    http::{
+        Request, Response, StatusCode,
+        service::web::{
+            extract::{Path, Query, State},
+            response::{Html, IntoResponse, Json},
+        },
     },
 };
 use redis::{AsyncCommands, aio::ConnectionManager};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio_postgres::{NoTls, Row};
 
 use super::App;
 
-type Error = Box<dyn std::error::Error + Send + Sync>;
 type Shard = Mutex<HashMap<String, (Instant, Value)>>;
 
 pub struct Database {
@@ -58,7 +60,7 @@ impl Database {
         }
     }
 
-    async fn client(&self) -> Result<deadpool_postgres::Client, Error> {
+    async fn client(&self) -> Result<deadpool_postgres::Client, BoxError> {
         Ok(self
             .pool
             .as_ref()
@@ -67,7 +69,7 @@ impl Database {
             .await?)
     }
 
-    async fn range(&self, query: Range) -> Result<Vec<Value>, Error> {
+    async fn range(&self, query: Range) -> Result<Vec<Value>, BoxError> {
         let limit = query.limit.unwrap_or(50).clamp(1, 50);
         let rows = self.client().await?.query(
             "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count
@@ -76,7 +78,7 @@ impl Database {
         Ok(rows.iter().map(item_json).collect())
     }
 
-    async fn fortunes(&self) -> Result<String, Error> {
+    async fn fortunes(&self) -> Result<String, BoxError> {
         let rows = self
             .client()
             .await?
@@ -93,7 +95,7 @@ impl Database {
         &self.shards[id as usize % self.shards.len()]
     }
 
-    async fn read(&self, id: i32, user: bool) -> Result<Response, Error> {
+    async fn read(&self, id: i32, user: bool) -> Result<Response, BoxError> {
         let (key, ttl) = if user {
             (format!("user:{id}"), 30)
         } else {
@@ -116,8 +118,12 @@ impl Database {
                 let row = client
                     .query_one("SELECT id,name,email,plan FROM users WHERE id=$1", &[&id])
                     .await?;
-                json!({"id":row.get::<_,i32>(0),"name":row.get::<_,&str>(1),
-                    "email":row.get::<_,&str>(2),"plan":row.get::<_,&str>(3)})
+                json!({
+                    "id": row.get::<_, i32>(0),
+                    "name": row.get::<_, &str>(1),
+                    "email": row.get::<_, &str>(2),
+                    "plan": row.get::<_, &str>(3),
+                })
             } else {
                 let row = client.query_one(
                     "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count
@@ -135,7 +141,7 @@ impl Database {
         Ok(response)
     }
 
-    async fn update(&self, id: i32, body: Update) -> Result<StatusCode, Error> {
+    async fn update(&self, id: i32, body: Update) -> Result<StatusCode, BoxError> {
         let mut cache = self.shard(id).lock().await;
         let mut redis = self.redis.clone().ok_or("REDIS_URL is unset")?;
         let count = self
@@ -164,11 +170,17 @@ fn cached(value: &Value, status: &'static str) -> Response {
 
 fn item_json(row: &Row) -> Value {
     json!({
-        "id":row.get::<_,i32>(0), "name":row.get::<_,&str>(1),
-        "category":row.get::<_,&str>(2), "price":row.get::<_,i32>(3),
-        "quantity":row.get::<_,i32>(4), "active":row.get::<_,bool>(5),
-        "tags":row.get::<_,Value>(6),
-        "rating":{"score":row.get::<_,i32>(7),"count":row.get::<_,i32>(8)}
+        "id": row.get::<_, i32>(0),
+        "name": row.get::<_, &str>(1),
+        "category": row.get::<_, &str>(2),
+        "price": row.get::<_, i32>(3),
+        "quantity": row.get::<_, i32>(4),
+        "active": row.get::<_, bool>(5),
+        "tags": row.get::<_, Value>(6),
+        "rating": {
+            "score": row.get::<_, i32>(7),
+            "count": row.get::<_, i32>(8),
+        },
     })
 }
 
@@ -197,12 +209,12 @@ pub struct Update {
     quantity: i32,
 }
 
-fn failure(err: Error) -> Response {
+fn failure(err: BoxError) -> Response {
     eprintln!("database: {err}");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 pub struct Items {
     count: usize,
     items: Vec<Value>,

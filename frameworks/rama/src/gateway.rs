@@ -1,4 +1,5 @@
-use super::App;
+use std::sync::Arc;
+
 use rama::{
     Layer, Service,
     graceful::WeakScope,
@@ -14,9 +15,14 @@ use rama::{
         service::web::{Router, response::IntoResponse},
     },
     layer::AddInputExtensionLayer,
-    net::{Protocol, uri::UriMatchReplaceOrigin},
+    net::{
+        Protocol,
+        address::HostWithOptPort,
+        uri::{Uri, UriMatchReplaceOrigin},
+    },
 };
-use std::sync::Arc;
+
+use super::App;
 
 pub fn routes(router: Router<Arc<App>>) -> Router<Arc<App>> {
     let client = EasyHttpWebClient::connector_builder(WeakScope::detached())
@@ -34,9 +40,7 @@ pub fn routes(router: Router<Arc<App>>) -> Router<Arc<App>> {
             RemoveRequestHeaderLayer::exact(HOST),
             RewriteUriLayer::new(UriMatchReplaceOrigin::new(
                 Protocol::HTTP,
-                "127.0.0.1:8080"
-                    .parse::<rama::net::address::HostWithOptPort>()
-                    .unwrap(),
+                "127.0.0.1:8080".parse::<HostWithOptPort>().unwrap(),
             )),
             AddInputExtensionLayer::new(TargetHttpVersion(Version::HTTP_11)),
             RemoveResponseHeaderLayer::hop_by_hop(),
@@ -49,13 +53,10 @@ pub fn routes(router: Router<Arc<App>>) -> Router<Arc<App>> {
         let upstream = upstream.clone();
         async move {
             request.headers_mut().remove("x-user-id");
-            if request
-                .uri()
-                .path()
-                .is_some_and(|p| p.as_encoded_str().starts_with("/api/"))
-            {
-                let mut check = Request::new(Body::empty());
-                *check.uri_mut() = "http://127.0.0.1:9090/_auth".parse().unwrap();
+            if request.uri().path().is_some_and(|p| p.has_prefix("api")) {
+                let mut check = Request::get(Uri::from_static("http://127.0.0.1:9090/_auth"))
+                    .body(Body::empty())
+                    .unwrap();
                 if let Some(token) = request.headers_mut().remove(AUTHORIZATION) {
                     check.headers_mut().insert(AUTHORIZATION, token);
                 }
