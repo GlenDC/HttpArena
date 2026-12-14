@@ -86,19 +86,26 @@ impl Database {
 
     async fn range(&self, query: Range) -> Result<Vec<Row>, BoxError> {
         let limit = query.limit.unwrap_or(50).clamp(1, 50);
-        let rows = self.client().await?.query(
+        let client = self.client().await?;
+        // Prepared once per connection, as the database guide recommends.
+        let range = client.prepare_cached(
             "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count
-             FROM items WHERE price BETWEEN $1 AND $2 LIMIT $3",
-            &[&query.min.unwrap_or(10), &query.max.unwrap_or(50), &limit]).await?;
+             FROM items WHERE price BETWEEN $1 AND $2 LIMIT $3").await?;
+        let rows = client
+            .query(
+                &range,
+                &[&query.min.unwrap_or(10), &query.max.unwrap_or(50), &limit],
+            )
+            .await?;
         Ok(rows)
     }
 
     async fn fortunes(&self) -> Result<String, BoxError> {
-        let rows = self
-            .client()
-            .await?
-            .query("SELECT id, message FROM fortune", &[])
+        let client = self.client().await?;
+        let fortunes = client
+            .prepare_cached("SELECT id, message FROM fortune")
             .await?;
+        let rows = client.query(&fortunes, &[]).await?;
         let mut rows = rows
             .iter()
             .map(|row| (row.get(0), row.get(1)))
@@ -137,9 +144,10 @@ impl Database {
             let client = self.client().await?;
             let value = match key {
                 Key::User(_) => {
-                    let row = client
-                        .query_one("SELECT id,name,email,plan FROM users WHERE id=$1", &[&id])
+                    let user = client
+                        .prepare_cached("SELECT id,name,email,plan FROM users WHERE id=$1")
                         .await?;
+                    let row = client.query_one(&user, &[&id]).await?;
                     Cached::User(User {
                         id: row.get(0),
                         name: row.get(1),
@@ -148,13 +156,13 @@ impl Database {
                     })
                 }
                 Key::Item(_) => {
-                    let row = client
-                        .query_one(
+                    let item = client
+                        .prepare_cached(
                             "SELECT id, name, category, price, quantity, active, tags,
                                     rating_score, rating_count FROM items WHERE id=$1",
-                            &[&id],
                         )
                         .await?;
+                    let row = client.query_one(&item, &[&id]).await?;
                     Cached::Item(Item::from(&row))
                 }
             };
@@ -171,13 +179,12 @@ impl Database {
     async fn update(&self, id: i32, body: Update) -> Result<StatusCode, BoxError> {
         let mut cache = self.shard(id).lock().await;
         let mut redis = self.redis.clone().ok_or("REDIS_URL is unset")?;
-        let count = self
-            .client()
-            .await?
-            .execute(
-                "UPDATE items SET name=$2,price=$3,quantity=$4 WHERE id=$1",
-                &[&id, &body.name, &body.price, &body.quantity],
-            )
+        let client = self.client().await?;
+        let update = client
+            .prepare_cached("UPDATE items SET name=$2,price=$3,quantity=$4 WHERE id=$1")
+            .await?;
+        let count = client
+            .execute(&update, &[&id, &body.name, &body.price, &body.quantity])
             .await?;
         if count == 0 {
             return Ok(StatusCode::NOT_FOUND);

@@ -1,11 +1,11 @@
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc};
 
 use rama::{
     Layer, Service,
     graceful::WeakScope,
     http::{
         Body, Request, StatusCode, Version,
-        client::EasyHttpWebClient,
+        client::{EasyHttpWebClient, HttpPooledConnectorConfig},
         conn::TargetHttpVersion,
         header::{AUTHORIZATION, HOST},
         layer::{
@@ -18,6 +18,7 @@ use rama::{
     net::{
         Protocol,
         address::{HostWithOptPort, SocketAddress},
+        client::pool::multiplex::SaturationPolicy,
         uri::{Uri, UriMatchReplaceOrigin},
     },
 };
@@ -27,6 +28,10 @@ use super::App;
 const UPSTREAM: HostWithOptPort = HostWithOptPort::local_ipv4_with_port(8080);
 const AUTH: SocketAddress = SocketAddress::local_ipv4(9090);
 
+// Requests beyond this many upstream connections wait for one, as a reverse
+// proxy's keepalive pool does: a cold burst does not dial one per stream.
+const MAX_UPSTREAM_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(128).unwrap();
+
 pub fn routes(router: Router<Arc<App>>) -> Router<Arc<App>> {
     let client = EasyHttpWebClient::connector_builder(WeakScope::detached())
         .with_default_tcp_connector()
@@ -34,7 +39,11 @@ pub fn routes(router: Router<Arc<App>>) -> Router<Arc<App>> {
         .without_proxy_support()
         .without_tls_support()
         .with_default_http_connector()
-        .with_default_connection_pool()
+        .with_connection_pool(HttpPooledConnectorConfig {
+            max_connections_per_id: Some(MAX_UPSTREAM_CONNECTIONS),
+            saturation_policy: SaturationPolicy::Wait,
+            ..Default::default()
+        })
         .build_client();
     let auth_uri = Uri::from_authority(Protocol::HTTP, AUTH).with_path("/_auth");
     let auth = Arc::new((client.clone(), auth_uri));
